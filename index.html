@@ -943,6 +943,33 @@
       };
 
       let activeController = null;
+      let requestQueue = Promise.resolve();
+      let nextRequestAt = 0;
+      let batchStartedAt = Date.now();
+      let batchProgress = "";
+      function pacedFetch(url, options) {
+        const run = async () => {
+          for (let attempt = 0; attempt < 4; attempt++) {
+            while (Date.now() < nextRequestAt) {
+              options.signal?.throwIfAborted();
+              setStatus("loading", `${batchProgress} · 接口限速，${Math.ceil((nextRequestAt - Date.now()) / 1000)} 秒后继续，请保持页面打开`);
+              await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+            options.signal?.throwIfAborted();
+            nextRequestAt = Date.now() + 31000;
+            const response = await fetch(url, options);
+            if (response.status !== 429) return response;
+            const retryAfter = response.headers.get("Retry-After");
+            const seconds = Number(retryAfter);
+            const retryTime = retryAfter && !Number.isFinite(seconds) ? Date.parse(retryAfter) : 0;
+            nextRequestAt = Math.max(Date.now() + 65000, retryTime || 0, Date.now() + (Number.isFinite(seconds) ? seconds * 1000 : 0));
+          }
+          throw new Error("服务仍在限流（同一 IP 每分钟 2 次），请稍后重试；办公室其他人同时使用也会占用额度。");
+        };
+        const result = requestQueue.then(run, run);
+        requestQueue = result.catch(() => {});
+        return result;
+      }
       let currentUrls = [];
       let currentDocument = "";
       let toastTimer = 0;
@@ -1049,7 +1076,7 @@
           page: String(page),
           pageSize: String(PAGE_SIZE)
         });
-        const response = await fetch(`${API_URL}/ListEmail?${query.toString()}`, {
+        const response = await pacedFetch(`${API_URL}/ListEmail?${query.toString()}`, {
           method: "GET",
           headers: { Accept: "application/json", "x-mail-key": "ahihimail" },
           signal
@@ -1231,14 +1258,14 @@
       async function loadMailboxResult(address, signal) {
         try {
           const mailbox = await fetchMailbox(address, signal);
-          const now = Date.now();
+          const now = batchStartedAt;
           const recentEmails = mailbox.emails.filter((emailItem) => isRecentEmail(emailItem, now));
           const newestEmail = [...recentEmails]
             .filter(item => String(item.from || "").toLowerCase().includes("notification@facebookmail.com"))
             .sort((left, right) => (parseReceivedAt(right && right.receivedAt) || 0) - (parseReceivedAt(left && left.receivedAt) || 0))
             .slice(0, 1);
           for (const item of newestEmail) {
-            const response = await fetch(`${API_URL}/GetEmail?${new URLSearchParams({ emailId: item.id })}`, {
+            const response = await pacedFetch(`${API_URL}/GetEmail?${new URLSearchParams({ emailId: item.id })}`, {
               headers: { Accept: "application/json", "x-mail-key": "ahihimail" }, signal
             });
             if (!response.ok) throw new Error(`读取邮件失败：${response.status}`);
@@ -1364,6 +1391,8 @@
         elements.input.removeAttribute("aria-invalid");
         if (activeController) activeController.abort();
         activeController = new AbortController();
+        batchStartedAt = Date.now();
+        batchProgress = `正在查询 0 / ${emails.length} 个邮箱`;
         setBusy(true);
         elements.resultsSection.hidden = true;
         currentUrls = [];
@@ -1374,9 +1403,13 @@
 
         try {
           let completed = 0;
+          const partialResults = [];
           const results = await mapWithConcurrency(emails, QUERY_CONCURRENCY, async (address) => {
             const result = await loadMailboxResult(address, activeController.signal);
             completed += 1;
+            partialResults.push(result);
+            renderBatch(partialResults);
+            batchProgress = `已查询 ${completed} / ${emails.length} 个邮箱`;
             setStatus("loading", `正在查询 ${completed} / ${emails.length} 个邮箱…`);
             return result;
           });
