@@ -851,7 +851,7 @@
         <section class="intro" aria-labelledby="page-title">
           <p class="eyebrow">Link scanner</p>
           <h1 id="page-title">批量从邮件里，找出你要的链接。</h1>
-          <p class="intro-copy">粘贴多个 MailMomy 临时邮箱，工具会并发查询，只处理最近 1 小时内收到的邮件，并提取其中的 HTTP/HTTPS 地址。</p>
+          <p class="intro-copy">粘贴多个 AhihiMail 邮箱，逐个查询最近 1 小时的 Facebook 通知邮件，每个邮箱最多提取一条邀请链接。</p>
         </section>
 
         <section class="query-panel" aria-label="查询邮箱">
@@ -919,7 +919,7 @@
     (() => {
       "use strict";
 
-      const API_URL = "https://mailmomy.com/api/mail/messages";
+      const API_URL = "https://api.ahihimail.com/mail/api/public/v1/MailService";
       const PAGE_SIZE = 100;
       const MAX_PAGES = 10;
       const MAX_MAILBOXES = 50;
@@ -1045,13 +1045,13 @@
 
       async function fetchPage(email, page, signal) {
         const query = new URLSearchParams({
-          to: email,
+          emailAddress: email,
           page: String(page),
-          limit: String(PAGE_SIZE)
+          pageSize: String(PAGE_SIZE)
         });
-        const response = await fetch(`${API_URL}?${query.toString()}`, {
+        const response = await fetch(`${API_URL}/ListEmail?${query.toString()}`, {
           method: "GET",
-          headers: { Accept: "application/json" },
+          headers: { Accept: "application/json", "x-mail-key": "ahihimail" },
           signal
         });
 
@@ -1066,10 +1066,11 @@
         }
 
         const data = await response.json();
+        if (!data.success || !Array.isArray(data.result?.items)) throw new Error("AhihiMail 查询失败，请稍后重试");
         return {
-          emails: Array.isArray(data.emails) ? data.emails : [],
-          total: Number.isFinite(Number(data.total)) ? Number(data.total) : 0,
-          pages: Number.isFinite(Number(data.pages)) ? Number(data.pages) : 0
+          emails: data.result.items.map(item => ({ ...item, receivedAt: item.emailDate || (item.creationTime ? item.creationTime + "+07:00" : "") })),
+          total: Number(data.result.totalCount) || 0,
+          pages: Math.ceil((Number(data.result.totalCount) || 0) / PAGE_SIZE)
         };
       }
 
@@ -1233,8 +1234,18 @@
           const now = Date.now();
           const recentEmails = mailbox.emails.filter((emailItem) => isRecentEmail(emailItem, now));
           const newestEmail = [...recentEmails]
+            .filter(item => String(item.from || "").toLowerCase().includes("notification@facebookmail.com"))
             .sort((left, right) => (parseReceivedAt(right && right.receivedAt) || 0) - (parseReceivedAt(left && left.receivedAt) || 0))
             .slice(0, 1);
+          for (const item of newestEmail) {
+            const response = await fetch(`${API_URL}/GetEmail?${new URLSearchParams({ emailId: item.id })}`, {
+              headers: { Accept: "application/json", "x-mail-key": "ahihimail" }, signal
+            });
+            if (!response.ok) throw new Error(`读取邮件失败：${response.status}`);
+            const detail = await response.json();
+            if (!detail.success || !detail.result?.emailContent) throw new Error("邮件详情不可用");
+            item.message = detail.result.emailContent.contentHtml || detail.result.emailContent.content || "";
+          }
           const enriched = newestEmail.map((emailItem) => ({
             email: emailItem,
             links: extractUrls(emailItem.message || emailItem.bodyText || "")
@@ -1248,7 +1259,7 @@
         } catch (error) {
           if (error && error.name === "AbortError") throw error;
           const message = error instanceof TypeError
-            ? "无法连接 MailMomy API，请检查网络。"
+            ? "无法连接 AhihiMail API，请检查网络后重试。"
             : String(error && error.message || "未知错误");
           return { address, mailbox: null, recentEmails: [], withLinks: [], urls: [], error: message };
         }
